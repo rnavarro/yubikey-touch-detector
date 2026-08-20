@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"os/exec"
 	"sync"
 
 	"github.com/esiqveland/notify"
@@ -13,6 +14,36 @@ const notificationsInterface = "org.freedesktop.Notifications"
 const notificationsClosedSignal = notificationsInterface + ".NotificationClosed"
 const notificationsPath dbus.ObjectPath = "/org/freedesktop/Notifications"
 const nameHasNoOwnerError = "org.freedesktop.DBus.Error.NameHasNoOwner"
+const touchSoundFile = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+
+// touchSound plays an audible alarm for as long as a touch request is pending.
+// A desktop notification on its own is easy to miss when the terminal that
+// triggered the request is not focused.
+type touchSound struct {
+	cmd *exec.Cmd
+}
+
+func (s *touchSound) start() {
+	s.stop()
+	cmd := exec.Command("paplay", touchSoundFile)
+	if err := cmd.Start(); err != nil {
+		log.Debugf("Cannot play touch sound: %v", err)
+		return
+	}
+	s.cmd = cmd
+}
+
+func (s *touchSound) stop() {
+	if s.cmd == nil {
+		return
+	}
+	if s.cmd.Process != nil {
+		s.cmd.Process.Kill()
+	}
+	// Reap it, otherwise every touch leaves a zombie behind.
+	s.cmd.Wait()
+	s.cmd = nil
+}
 
 type notificationReference struct {
 	owner string
@@ -46,7 +77,7 @@ func SetupLibnotifyNotifier(notifiers *sync.Map) {
 		AppIcon: "yubikey-touch-detector",
 		Summary: "YubiKey is waiting for a touch",
 	}
-	notification.AddHint(notify.Hint{ID: "transient", Variant: dbus.MakeVariant(true)})
+	notification.AddHint(notify.Hint{ID: "urgency", Variant: dbus.MakeVariant(byte(2))})
 
 	conn, signals, err := connectDBus()
 	if err != nil {
@@ -59,6 +90,8 @@ func SetupLibnotifyNotifier(notifiers *sync.Map) {
 
 	activeTouchWaits := 0
 	reference := notificationReference{}
+	sound := touchSound{}
+	defer sound.stop()
 
 	for {
 		var value Message
@@ -79,6 +112,7 @@ func SetupLibnotifyNotifier(notifiers *sync.Map) {
 			activeTouchWaits--
 		}
 		if activeTouchWaits > 0 {
+			sound.start()
 			if err := showNotification(conn, &reference, &notification); err != nil {
 				log.Error("Cannot show notification (will reconnect to DBUS): ", err)
 				newConn, newSignals, err := reconnectDBus(conn, &reference)
@@ -91,15 +125,18 @@ func SetupLibnotifyNotifier(notifiers *sync.Map) {
 					log.Error("Cannot show notification after reconnect: ", err)
 				}
 			}
-		} else if reference.id != 0 {
-			if err := closeTrackedNotification(conn, &reference); err != nil {
-				log.Error("Cannot close notification (will reconnect to DBUS): ", err)
-				newConn, newSignals, err := reconnectDBus(conn, &reference)
-				if err != nil {
-					log.Error("Failed to reconnect: ", err)
-					continue
+		} else {
+			sound.stop()
+			if reference.id != 0 {
+				if err := closeTrackedNotification(conn, &reference); err != nil {
+					log.Error("Cannot close notification (will reconnect to DBUS): ", err)
+					newConn, newSignals, err := reconnectDBus(conn, &reference)
+					if err != nil {
+						log.Error("Failed to reconnect: ", err)
+						continue
+					}
+					conn, signals = newConn, newSignals
 				}
-				conn, signals = newConn, newSignals
 			}
 		}
 	}
